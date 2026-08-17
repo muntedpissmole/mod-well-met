@@ -1,0 +1,34 @@
+[worldserver]
+
+###################################################################################################
+# MOD-WELL-MET
+# Bots /hi a real player when they run past, and /hi back if you /hi them.
+# Requires mod-playerbots. Independent of mod-ollama-chat.
+###################################################################################################
+
+# Enable pass-by /hi and /hi-back
+# Default: 1
+WellMet.Enable = 1
+
+# Percent chance a bot /hi's when they run into say range. One roll per approach.
+# 0 disables pass-by greetings. /hi-back still uses ReplyChance.
+# Default: 20
+WellMet.PassByChance = 20
+
+# Seconds before the same bot will /hi the same player again
+# Default: 180
+WellMet.PassByCooldown = 180
+
+# Percent chance a bot /hi's back when a real player /hi's, /wave's, /greet's, or /hail's them
+# Default: 90
+WellMet.ReplyChance = 90
+
+# Range is core TRADE_DISTANCE (~11 yards), not ListenRange.Say. They only /hi when you are next to them.
+
+# Do not /hi while the bot or the player is in combat
+# Default: 1
+WellMet.DisableInCombat = 1
+
+# Extra console lines when a bot /hi's
+# Default: 0
+WellMet.Debug = 0

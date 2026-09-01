@@ -11,26 +11,35 @@
 #include "Player.h"
 #include "PlayerbotMgr.h"
 #include "Random.h"
+#include "RandomPlayerbotMgr.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
-#include <chrono>
-#include <exception>
 #include <mutex>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace
 {
+    constexpr uint32 BOT_REPEAT_GAP = 10;
+
     std::mutex g_HelloMutex;
     std::unordered_map<uint64, std::unordered_map<uint64, time_t>> g_LastHelloAt;
     std::unordered_map<uint64, std::unordered_set<uint64>> g_InHelloRange;
     std::unordered_map<uint64, time_t> g_LastPlayerHelloAt;
+    std::unordered_map<uint64, time_t> g_LastBotHelloAt;
     std::unordered_map<uint64, uint64> g_LastGreeter;
+
+    struct PendingHello
+    {
+        uint64 botGuid = 0;
+        uint64 targetGuid = 0;
+        uint32 remainingMs = 0;
+    };
+    std::vector<PendingHello> g_Pending;
 }
 
 WellMet& WellMet::Instance()
@@ -63,6 +72,22 @@ float WellMet::HelloDistance() const
     return TRADE_DISTANCE;
 }
 
+float WellMet::LeaveDistance() const
+{
+    // Hysteresis so a bot weaving the 11-yard line does not re-enter every tick.
+    return HelloDistance() + 4.0f;
+}
+
+bool WellMet::IsBotPlayer(Player* player) const
+{
+    if (!player)
+        return false;
+    if (PlayerbotsMgr::instance().GetPlayerbotAI(player))
+        return true;
+    // True before AI is attached, which happens after the bot is already in-world.
+    return sRandomPlayerbotMgr.IsRandomBot(player);
+}
+
 bool WellMet::IsHelloEmote(uint32 textEmote)
 {
     return textEmote == TEXT_EMOTE_HELLO || textEmote == TEXT_EMOTE_WAVE ||
@@ -75,7 +100,31 @@ void WellMet::RememberHelloPair(uint64 botGuid, uint64 playerGuid, time_t when)
     std::lock_guard<std::mutex> lock(g_HelloMutex);
     g_LastHelloAt[botGuid][playerGuid] = when;
     g_LastPlayerHelloAt[playerGuid] = when;
+    g_LastBotHelloAt[botGuid] = when;
     g_LastGreeter[playerGuid] = botGuid;
+}
+
+bool WellMet::TryClaimHello(uint64 botGuid, uint64 playerGuid, time_t now)
+{
+    std::lock_guard<std::mutex> lock(g_HelloMutex);
+    auto botIt = g_LastHelloAt.find(botGuid);
+    if (botIt != g_LastHelloAt.end())
+    {
+        auto playerIt = botIt->second.find(playerGuid);
+        if (playerIt != botIt->second.end() &&
+            difftime(now, playerIt->second) < _passByCooldown)
+            return false;
+    }
+    auto burstIt = g_LastBotHelloAt.find(botGuid);
+    if (burstIt != g_LastBotHelloAt.end() &&
+        difftime(now, burstIt->second) < BOT_REPEAT_GAP)
+        return false;
+
+    g_LastHelloAt[botGuid][playerGuid] = now;
+    g_LastPlayerHelloAt[playerGuid] = now;
+    g_LastBotHelloAt[botGuid] = now;
+    g_LastGreeter[playerGuid] = botGuid;
+    return true;
 }
 
 bool WellMet::PairOnCooldown(uint64 botGuid, uint64 playerGuid, time_t now) const
@@ -88,6 +137,15 @@ bool WellMet::PairOnCooldown(uint64 botGuid, uint64 playerGuid, time_t now) cons
     if (playerIt == botIt->second.end())
         return false;
     return difftime(now, playerIt->second) < _passByCooldown;
+}
+
+bool WellMet::BotHelloRecently(uint64 botGuid, time_t now) const
+{
+    std::lock_guard<std::mutex> lock(g_HelloMutex);
+    auto it = g_LastBotHelloAt.find(botGuid);
+    if (it == g_LastBotHelloAt.end())
+        return false;
+    return difftime(now, it->second) < BOT_REPEAT_GAP;
 }
 
 bool WellMet::PlayerHelloRecently(uint64 playerGuid, time_t now, uint32 gapSeconds) const
@@ -131,6 +189,8 @@ bool WellMet::BotCanHello(Player* bot, Player* player) const
         return false;
     if (player->GetGroup() && bot->GetGroup() && player->GetGroup() == bot->GetGroup())
         return false;
+    if (IsBotPlayer(player))
+        return false;
     if (!PlayerbotsMgr::instance().GetPlayerbotAI(bot))
         return false;
     return true;
@@ -156,29 +216,43 @@ void WellMet::QueueHelloAt(Player* bot, Player* target)
     if (!bot || !target)
         return;
 
-    uint64 botGuid = bot->GetGUID().GetRawValue();
-    uint64 targetGuid = target->GetGUID().GetRawValue();
-    RememberHelloPair(botGuid, targetGuid, time(nullptr));
-    uint32 delay = urand(350, 1100);
+    PendingHello pending;
+    pending.botGuid = bot->GetGUID().GetRawValue();
+    pending.targetGuid = target->GetGUID().GetRawValue();
+    pending.remainingMs = urand(350, 1100);
 
-    std::thread([botGuid, targetGuid, delay]()
+    std::lock_guard<std::mutex> lock(g_HelloMutex);
+    g_Pending.push_back(pending);
+}
+
+void WellMet::ProcessPending(uint32 diff)
+{
+    std::vector<PendingHello> due;
     {
-        try
+        std::lock_guard<std::mutex> lock(g_HelloMutex);
+        for (auto it = g_Pending.begin(); it != g_Pending.end();)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-            Player* botPtr = ObjectAccessor::FindPlayer(ObjectGuid(botGuid));
-            Player* targetPtr = ObjectAccessor::FindPlayer(ObjectGuid(targetGuid));
-            if (!botPtr || !targetPtr)
-                return;
-            if (!sWellMet.BotCanHello(botPtr, targetPtr))
-                return;
-            sWellMet.PlayHelloAt(botPtr, targetPtr);
+            if (it->remainingMs > diff)
+            {
+                it->remainingMs -= diff;
+                ++it;
+                continue;
+            }
+            due.push_back(*it);
+            it = g_Pending.erase(it);
         }
-        catch (std::exception const& e)
-        {
-            LOG_ERROR("module", "WellMet: hello emote exception: {}", e.what());
-        }
-    }).detach();
+    }
+
+    for (PendingHello const& hello : due)
+    {
+        Player* botPtr = ObjectAccessor::FindPlayer(ObjectGuid(hello.botGuid));
+        Player* targetPtr = ObjectAccessor::FindPlayer(ObjectGuid(hello.targetGuid));
+        if (!botPtr || !targetPtr)
+            continue;
+        if (!BotCanHello(botPtr, targetPtr))
+            continue;
+        PlayHelloAt(botPtr, targetPtr);
+    }
 }
 
 Player* WellMet::ClosestEligibleBot(Player* player) const
@@ -210,6 +284,8 @@ Player* WellMet::ClosestEligibleBot(Player* player) const
 
 void WellMet::Update(uint32 diff)
 {
+    ProcessPending(diff);
+
     if (!_enabled || _passByChance == 0)
         return;
 
@@ -225,20 +301,22 @@ void WellMet::Update(uint32 diff)
         Player* player = itr.second;
         if (!player || !player->IsInWorld() || !player->IsAlive())
             continue;
-        if (PlayerbotsMgr::instance().GetPlayerbotAI(player))
+        if (IsBotPlayer(player))
             continue;
         if (_disableInCombat && player->IsInCombat())
             continue;
 
         std::vector<Player*> nearby;
-        Acore::AnyPlayerInObjectRangeCheck check(player, HelloDistance());
+        float leaveRange = LeaveDistance();
+        Acore::AnyPlayerInObjectRangeCheck check(player, leaveRange);
         Acore::PlayerListSearcher<Acore::AnyPlayerInObjectRangeCheck> searcher(player, nearby, check);
-        Cell::VisitObjects(player, searcher, HelloDistance());
+        Cell::VisitObjects(player, searcher, leaveRange);
 
         std::unordered_set<uint64> stillNear;
         uint64 playerGuid = player->GetGUID().GetRawValue();
         uint32 playerGap = player->isMoving() ? 12 : 45;
         bool greetedThisPlayer = PlayerHelloRecently(playerGuid, now, playerGap);
+        float enterRange = HelloDistance();
 
         for (Player* bot : nearby)
         {
@@ -248,16 +326,21 @@ void WellMet::Update(uint32 diff)
             uint64 botGuid = bot->GetGUID().GetRawValue();
             stillNear.insert(botGuid);
 
+            if (player->GetDistance(bot) > enterRange)
+                continue;
+
             bool entered = MarkEnteredRange(botGuid, playerGuid);
             if (!entered)
                 continue;
             if (!bot->isMoving() && !player->isMoving())
                 continue;
-            if (PairOnCooldown(botGuid, playerGuid, now))
+            if (PairOnCooldown(botGuid, playerGuid, now) || BotHelloRecently(botGuid, now))
                 continue;
             if (greetedThisPlayer)
                 continue;
             if (urand(0, 99) >= _passByChance)
+                continue;
+            if (!TryClaimHello(botGuid, playerGuid, now))
                 continue;
 
             if (_debug)
@@ -287,7 +370,7 @@ void WellMet::HandleTextEmote(Player* player, uint32 textEmote, ObjectGuid targe
     if (!player || !_enabled || !IsHelloEmote(textEmote))
         return;
 
-    if (PlayerbotsMgr::instance().GetPlayerbotAI(player))
+    if (IsBotPlayer(player))
     {
         if (Player* target = ObjectAccessor::FindConnectedPlayer(targetGuid))
             RememberHelloPair(player->GetGUID().GetRawValue(), target->GetGUID().GetRawValue(), time(nullptr));
@@ -325,6 +408,16 @@ void WellMet::HandleTextEmote(Player* player, uint32 textEmote, ObjectGuid targe
 
     if (!bot)
         return;
+
+    time_t now = time(nullptr);
+    uint64 botGuid = bot->GetGUID().GetRawValue();
+    uint64 playerGuid = player->GetGUID().GetRawValue();
+    if (!TryClaimHello(botGuid, playerGuid, now))
+    {
+        if (_debug)
+            LOG_INFO("module", "WellMet: skip /hi-back {} -> {} (cooldown)", bot->GetName(), player->GetName());
+        return;
+    }
 
     if (_debug)
         LOG_INFO("module", "WellMet: {} /hi back to {}", bot->GetName(), player->GetName());
